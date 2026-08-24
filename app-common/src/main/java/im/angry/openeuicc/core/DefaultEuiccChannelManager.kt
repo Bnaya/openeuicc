@@ -3,6 +3,7 @@ package im.angry.openeuicc.core
 import android.content.Context
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.os.SystemClock
 import android.telephony.SubscriptionManager
 import android.util.Log
 import im.angry.openeuicc.core.usb.UsbCcidContext
@@ -28,9 +29,25 @@ open class DefaultEuiccChannelManager(
 ) : EuiccChannelManager {
     companion object {
         const val TAG = "EuiccChannelManager"
+
+        /**
+         * How long to remember that a (slot, port) failed to open before probing it again.
+         */
+        const val FAILED_OPEN_CACHE_MILLIS = 10_000L
     }
 
     private val channelCache = mutableListOf<EuiccChannel>()
+
+    /**
+     * Ports that failed to open, keyed by (physicalSlotIndex, portIndex), storing the
+     * elapsedRealtime of the last failed attempt.
+     *
+     * Only successful opens are added to [channelCache]. Without remembering failures too,
+     * a port with no card present is fully re-probed on every single call -- each one going
+     * out to OMAPI (getUiccReader -> getReaders) and coming back "no UICC". Any caller that
+     * enumerates ports repeatedly then spins com.android.se at 100% CPU.
+     */
+    private val failedOpenCache = mutableMapOf<Pair<Int, Int>, Long>()
 
     private var usbChannels = mutableListOf<EuiccChannel>()
 
@@ -147,6 +164,16 @@ open class DefaultEuiccChannelManager(
                 return null
             }
 
+            // Back off from ports we recently failed to open, instead of re-probing OMAPI
+            // every time. Cleared by invalidate() so an inserted card is still picked up.
+            val portKey = Pair(port.card.physicalSlotIndex, port.portIndex)
+            failedOpenCache[portKey]?.let { lastFailure ->
+                if (SystemClock.elapsedRealtime() - lastFailure < FAILED_OPEN_CACHE_MILLIS) {
+                    return null
+                }
+                failedOpenCache.remove(portKey)
+            }
+
             // This function is not responsible for managing USB channels (see the initial check)
             val channels =
                 tryOpenChannelWithKnownAids { isdrAid, seId ->
@@ -158,9 +185,11 @@ open class DefaultEuiccChannelManager(
                 }
 
             if (channels.isNotEmpty()) {
+                failedOpenCache.remove(portKey)
                 channelCache.addAll(channels)
                 return channels
             } else {
+                failedOpenCache[portKey] = SystemClock.elapsedRealtime()
                 Log.i(
                     TAG,
                     "Was able to open channel for logical slot ${port.logicalSlotIndex}, but the channel is invalid (cannot get eID or profiles without errors). This slot might be broken, aborting."
@@ -415,6 +444,7 @@ open class DefaultEuiccChannelManager(
         usbChannels.forEach { it.close() }
         usbChannels.clear()
         channelCache.clear()
+        failedOpenCache.clear()
         euiccChannelFactory.cleanup()
     }
 }
